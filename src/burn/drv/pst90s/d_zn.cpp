@@ -146,6 +146,9 @@ struct ZnMcu {
 	UINT8 send[10];
 };
 static ZnMcu znmcu;
+static INT32 zn_rc_controller;	// Go By RC
+static INT16 ZnAnalog[2];
+static UINT8 ZnAnalogPort[8];
 
 // cbaj FIFOs (IDT7202, 1024 bytes each)
 struct ZnFifo {
@@ -412,6 +415,18 @@ static struct BurnInputInfo GlpracrInputList[] = {
 
 STDINPUTINFO(Glpracr)
 
+// Go By RC: the RC transmitter's wheel and trigger (accelerate / brake)
+static struct BurnInputInfo GobyrcInputList[] = {
+	ZN_P1_START,
+	{"P1 Wheel",		BIT_ANALOG_REL,	(UINT8*)&ZnAnalog[0],	"p1 x-axis"	},
+	{"P1 Trigger",		BIT_ANALOG_REL,	(UINT8*)&ZnAnalog[1],	"p1 y-axis"	},	// up: accelerate, down: brake
+	ZI("P1 Button 1",	"p1 fire 1",	0, 4),
+	ZI("P1 Button 2",	"p1 fire 2",	0, 5),
+	ZN_SYSTEM
+};
+
+STDINPUTINFO(Gobyrc)
+
 // DIP switches (Dip A: the 4 position switch read through the MCU)
 
 static struct BurnDIPInfo ZnDIPList[] =
@@ -618,7 +633,7 @@ static void znmcu_latch()
 	znmcu.send[0] = (znmcu.databytes << 4) | (DrvDips[0] & 0x0f);
 	for (INT32 i = 1; i < 10; i++) znmcu.send[i] = 0;
 	if (znmcu.analog_read) {
-		for (INT32 i = 0; i < 8; i++) znmcu.send[1 + i] = 0xff;	// no analog inputs hooked up
+		for (INT32 i = 0; i < 8; i++) znmcu.send[1 + i] = ZnAnalogPort[i];
 	}
 }
 
@@ -876,6 +891,7 @@ static UINT8 *GnFlashMem;	// firm (2MB) + zoom program (512KB) + waves (3 x 2MB,
 static UINT8 *GnEprom;		// the BIOS flasher EPROM (1MB)
 
 static UINT8 gnet_control;
+static INT32 gnet_watchdog;		// frames since the MB3773 was last clocked
 static UINT8 gnet_control3;
 static UINT16 gnet_control2;
 
@@ -1603,6 +1619,8 @@ static void gnet_control_w(UINT8 data)
 		}
 	}
 
+	if ((data ^ gnet_control) & 0x20) gnet_watchdog = 0;
+
 	gnet_control = data;
 }
 
@@ -1692,6 +1710,7 @@ static void gnet_reset()
 	gnet_control = 0x10;
 	gnet_control2 = 0;
 	gnet_control3 = 0;
+	gnet_watchdog = 0;
 
 	TaitoZoomReset();
 	TaitoZoomSetHalt(1);	// no valid program in the flash before the BIOS has put one there
@@ -1717,6 +1736,7 @@ static void gnet_scan(INT32 nAction)
 		SCAN_VAR(gnet_control);
 		SCAN_VAR(gnet_control2);
 		SCAN_VAR(gnet_control3);
+		SCAN_VAR(gnet_watchdog);
 	}
 }
 
@@ -1814,6 +1834,10 @@ static UINT8 zn_read8(UINT32 a)
 	if (board->nFamily == F_CBAJ) {
 		if (a == 0x1fb00000) { sound_sync(); return fifo_read(1); }
 		if (a == 0x1fb00003) { sound_sync(); return fifo_ef(1) << 1; }
+		// (nothing at 1 and 2: going on to zn_read32() below would take a byte out of
+		// the FIFO. The game reads the status as a halfword at 0x1fb00002, so every
+		// poll lost the Z80's reply: "Z80 HARDWEAR ERROR!!")
+		if (a == 0x1fb00001 || a == 0x1fb00002) return 0;
 	}
 	if (board->nFamily == F_TAITO_A && a == 0x1fb80002) {
 		sound_sync();
@@ -2464,6 +2488,7 @@ static INT32 ZnInit(const ZnRomLoad *load, INT32 type)
 	if (ZnRegion[ZR_EEPROM]) memcpy(DrvEEPROM, ZnRegion[ZR_EEPROM], 0x800);
 
 	psx_cpu_hz = board->bZn2 ? 25000000 : 16934400;
+	if (board->nFamily == F_VISCO) psx_cpu_hz = 25000000; // aerofgts needs a little boost to prevent tile loss on the titlescreen (after coin-up)
 
 	PsxInit(0x400000, DrvBiosROM, 0x80000, psx_cpu_hz, PSX_GPU_TYPE2, board->nVramLines);
 	PsxSetReadHandlers(zn_read8, zn_read16, zn_read32);
@@ -2666,6 +2691,8 @@ static INT32 ZnExit()
 		ZnRegionLen[i] = 0;
 	}
 
+	zn_rc_controller = 0;
+
 	BurnFreeMemIndex();
 
 	return 0;
@@ -2718,7 +2745,7 @@ static void spu_mix(double gain)
 
 static INT32 ZnFrame()
 {
-	if (DrvReset) {
+	if (DrvReset || (board->nFamily == F_GNET && ++gnet_watchdog > 300)) {
 		DrvDoReset();
 	}
 
@@ -2729,6 +2756,12 @@ static INT32 ZnFrame()
 		UINT8 v = 0xff;
 		for (INT32 b = 0; b < 8; b++) if (ZnJoy[p][b]) v &= ~(1 << b);
 		ZnPort[p] = v;
+	}
+
+	memset(ZnAnalogPort, 0xff, sizeof(ZnAnalogPort));
+	if (zn_rc_controller) {
+		ZnAnalogPort[0] = ProcessAnalog(ZnAnalog[0], 0, INPUT_DEADZONE, 0x00, 0xff);	// wheel: 0x00 left .. 0xff right
+		ZnAnalogPort[1] = ProcessAnalog(ZnAnalog[1], 1, INPUT_DEADZONE, 0x00, 0xff);	// trigger: 0x00 brake .. 0xff accelerate
 	}
 
 	PsxNewFrame();
@@ -3027,7 +3060,7 @@ struct BurnDriver BurnDrvCoh1000c = {
 	"coh1000c", NULL, NULL, NULL, "1995",
 	"Capcom ZN-1\0", "BIOS only", "Capcom", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_BOARDROM, 0, HARDWARE_MISC_POST90S, GBF_BIOS, 0,
+	BDF_BOARDROM, 0, HARDWARE_SONY_PSX_ARCADE, GBF_BIOS, 0,
 	NULL, coh1000cRomInfo, coh1000cRomName, NULL, NULL, NULL, NULL, NULL, NULL,
 	NULL, NULL, NULL, NULL, NULL, NULL, 0x8000,
 	640, 480, 4, 3
@@ -3048,7 +3081,7 @@ struct BurnDriver BurnDrvCoh3002c = {
 	"coh3002c", NULL, NULL, NULL, "1997",
 	"Capcom ZN-2\0", "BIOS only", "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_BOARDROM, 0, HARDWARE_MISC_POST90S, GBF_BIOS, 0,
+	BDF_BOARDROM, 0, HARDWARE_SONY_PSX_ARCADE, GBF_BIOS, 0,
 	NULL, coh3002cRomInfo, coh3002cRomName, NULL, NULL, NULL, NULL, NULL, NULL,
 	NULL, NULL, NULL, NULL, NULL, NULL, 0x8000,
 	640, 480, 4, 3
@@ -3069,7 +3102,7 @@ struct BurnDriver BurnDrvCoh1002m = {
 	"coh1002m", NULL, NULL, NULL, "1997",
 	"Tecmo TPS System\0", "BIOS only", "Tecmo", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_BOARDROM, 0, HARDWARE_MISC_POST90S, GBF_BIOS, 0,
+	BDF_BOARDROM, 0, HARDWARE_SONY_PSX_ARCADE, GBF_BIOS, 0,
 	NULL, coh1002mRomInfo, coh1002mRomName, NULL, NULL, NULL, NULL, NULL, NULL,
 	NULL, NULL, NULL, NULL, NULL, NULL, 0x8000,
 	640, 480, 4, 3
@@ -3090,7 +3123,7 @@ struct BurnDriver BurnDrvCoh1002v = {
 	"coh1002v", NULL, NULL, NULL, "1996",
 	"Video System ZN-1\0", "BIOS only", "Video System Co.", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_BOARDROM, 0, HARDWARE_MISC_POST90S, GBF_BIOS, 0,
+	BDF_BOARDROM, 0, HARDWARE_SONY_PSX_ARCADE, GBF_BIOS, 0,
 	NULL, coh1002vRomInfo, coh1002vRomName, NULL, NULL, NULL, NULL, NULL, NULL,
 	NULL, NULL, NULL, NULL, NULL, NULL, 0x8000,
 	640, 480, 4, 3
@@ -3111,7 +3144,7 @@ struct BurnDriver BurnDrvCoh1000t = {
 	"coh1000t", NULL, NULL, NULL, "1995",
 	"Taito FX-1\0", "BIOS only", "Taito", "Taito FX-1A",
 	NULL, NULL, NULL, NULL,
-	BDF_BOARDROM, 0, HARDWARE_MISC_POST90S, GBF_BIOS, 0,
+	BDF_BOARDROM, 0, HARDWARE_SONY_PSX_ARCADE, GBF_BIOS, 0,
 	NULL, coh1000tRomInfo, coh1000tRomName, NULL, NULL, NULL, NULL, NULL, NULL,
 	NULL, NULL, NULL, NULL, NULL, NULL, 0x8000,
 	640, 480, 4, 3
@@ -3132,7 +3165,7 @@ struct BurnDriver BurnDrvCoh1002e = {
 	"coh1002e", NULL, NULL, NULL, "1996",
 	"Eighting / Raizing ZN-1\0", "BIOS only", "Eighting / Raizing", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_BOARDROM, 0, HARDWARE_MISC_POST90S, GBF_BIOS, 0,
+	BDF_BOARDROM, 0, HARDWARE_SONY_PSX_ARCADE, GBF_BIOS, 0,
 	NULL, coh1002eRomInfo, coh1002eRomName, NULL, NULL, NULL, NULL, NULL, NULL,
 	NULL, NULL, NULL, NULL, NULL, NULL, 0x8000,
 	640, 480, 4, 3
@@ -3153,7 +3186,7 @@ struct BurnDriver BurnDrvCoh1000a = {
 	"coh1000a", NULL, NULL, NULL, "1995",
 	"Acclaim ZN-1\0", "BIOS only", "Acclaim", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_BOARDROM, 0, HARDWARE_MISC_POST90S, GBF_BIOS, 0,
+	BDF_BOARDROM, 0, HARDWARE_SONY_PSX_ARCADE, GBF_BIOS, 0,
 	NULL, coh1000aRomInfo, coh1000aRomName, NULL, NULL, NULL, NULL, NULL, NULL,
 	NULL, NULL, NULL, NULL, NULL, NULL, 0x8000,
 	640, 480, 4, 3
@@ -3174,7 +3207,7 @@ struct BurnDriver BurnDrvCoh1001l = {
 	"coh1001l", NULL, NULL, NULL, "1995",
 	"Atlus ZN-1\0", "BIOS only", "Atlus", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_BOARDROM, 0, HARDWARE_MISC_POST90S, GBF_BIOS, 0,
+	BDF_BOARDROM, 0, HARDWARE_SONY_PSX_ARCADE, GBF_BIOS, 0,
 	NULL, coh1001lRomInfo, coh1001lRomName, NULL, NULL, NULL, NULL, NULL, NULL,
 	NULL, NULL, NULL, NULL, NULL, NULL, 0x8000,
 	640, 480, 4, 3
@@ -3228,7 +3261,7 @@ struct BurnDriver BurnDrvTs2 = {
 	"ts2", NULL, "coh1000c", NULL, "1995",
 	"Battle Arena Toshinden 2 (Europe 951124)\0", NULL, "Capcom / Takara", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, ts2RomInfo, ts2RomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bBiosDIPInfo,
 	ts2Init, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -3282,7 +3315,7 @@ struct BurnDriver BurnDrvTs2u = {
 	"ts2u", "ts2", "coh1000c", NULL, "1995",
 	"Battle Arena Toshinden 2 (USA 951124)\0", NULL, "Capcom / Takara", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, ts2uRomInfo, ts2uRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bBiosDIPInfo,
 	ts2uInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -3332,7 +3365,7 @@ struct BurnDriver BurnDrvTs2ua = {
 	"ts2ua", "ts2", "coh1000c", NULL, "1995",
 	"Battle Arena Toshinden 2 (USA 951124, 32Mb mask ROMs)\0", NULL, "Capcom / Takara", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, ts2uaRomInfo, ts2uaRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bBiosDIPInfo,
 	ts2uaInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -3386,7 +3419,7 @@ struct BurnDriver BurnDrvTs2j = {
 	"ts2j", "ts2", "coh1000c", NULL, "1995",
 	"Battle Arena Toshinden 2 (Japan 951124)\0", NULL, "Capcom / Takara", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, ts2jRomInfo, ts2jRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bBiosDIPInfo,
 	ts2jInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -3436,7 +3469,7 @@ struct BurnDriver BurnDrvTs2ja = {
 	"ts2ja", "ts2", "coh1000c", NULL, "1995",
 	"Battle Arena Toshinden 2 (Japan 951124, 32Mb mask ROMs)\0", NULL, "Capcom / Takara", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, ts2jaRomInfo, ts2jaRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bBiosDIPInfo,
 	ts2jaInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -3491,7 +3524,7 @@ struct BurnDriver BurnDrvStarglad = {
 	"starglad", NULL, "coh1000c", NULL, "1996",
 	"Star Gladiator Episode I: Final Crusade (USA 960627)\0", NULL, "Capcom", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, stargladRomInfo, stargladRomName, NULL, NULL, NULL, NULL, Capcom4bInputInfo, Capcom4bBiosDIPInfo,
 	stargladInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -3546,7 +3579,7 @@ struct BurnDriver BurnDrvStargladj = {
 	"stargladj", "starglad", "coh1000c", NULL, "1996",
 	"Star Gladiator Episode I: Final Crusade (Japan 960627)\0", NULL, "Capcom", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, stargladjRomInfo, stargladjRomName, NULL, NULL, NULL, NULL, Capcom4bInputInfo, Capcom4bBiosDIPInfo,
 	stargladjInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -3589,7 +3622,7 @@ struct BurnDriver BurnDrvGlpracr = {
 	"glpracr", NULL, "coh1000c", NULL, "1996",
 	"Gallop Racer (English Ver 10.17.K)\0", NULL, "Tecmo", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 1, HARDWARE_MISC_POST90S, GBF_SPORTSMISC, 0,
+	BDF_GAME_WORKING, 1, HARDWARE_SONY_PSX_ARCADE, GBF_SPORTSMISC, 0,
 	NULL, glpracrRomInfo, glpracrRomName, NULL, NULL, NULL, NULL, GlpracrInputInfo, GlpracrBiosDIPInfo,
 	glpracrInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -3632,7 +3665,7 @@ struct BurnDriver BurnDrvGlpracrj = {
 	"glpracrj", "glpracr", "coh1000c", NULL, "1996",
 	"Gallop Racer (Japanese Ver 9.01.12)\0", NULL, "Tecmo", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 1, HARDWARE_MISC_POST90S, GBF_SPORTSMISC, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 1, HARDWARE_SONY_PSX_ARCADE, GBF_SPORTSMISC, 0,
 	NULL, glpracrjRomInfo, glpracrjRomName, NULL, NULL, NULL, NULL, GlpracrInputInfo, GlpracrBiosDIPInfo,
 	glpracrjInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -3687,7 +3720,7 @@ struct BurnDriver BurnDrvSfex = {
 	"sfex", NULL, "coh1000c", NULL, "1996",
 	"Street Fighter EX (Europe 961219)\0", NULL, "Capcom / Arika", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfexRomInfo, sfexRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bBiosDIPInfo,
 	sfexInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -3742,7 +3775,7 @@ struct BurnDriver BurnDrvSfexu = {
 	"sfexu", "sfex", "coh1000c", NULL, "1996",
 	"Street Fighter EX (USA 961219)\0", NULL, "Capcom / Arika", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfexuRomInfo, sfexuRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bBiosDIPInfo,
 	sfexuInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -3797,7 +3830,7 @@ struct BurnDriver BurnDrvSfexa = {
 	"sfexa", "sfex", "coh1000c", NULL, "1996",
 	"Street Fighter EX (Asia 961219)\0", NULL, "Capcom / Arika", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfexaRomInfo, sfexaRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bBiosDIPInfo,
 	sfexaInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -3852,7 +3885,7 @@ struct BurnDriver BurnDrvSfexj = {
 	"sfexj", "sfex", "coh1000c", NULL, "1996",
 	"Street Fighter EX (Japan 961130)\0", NULL, "Capcom / Arika", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfexjRomInfo, sfexjRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bBiosDIPInfo,
 	sfexjInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -3907,7 +3940,7 @@ struct BurnDriver BurnDrvSfexp = {
 	"sfexp", NULL, "coh1000c", NULL, "1997",
 	"Street Fighter EX Plus (USA 970407)\0", NULL, "Capcom / Arika", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfexpRomInfo, sfexpRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bBiosDIPInfo,
 	sfexpInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -3962,7 +3995,7 @@ struct BurnDriver BurnDrvSfexpu1 = {
 	"sfexpu1", "sfexp", "coh1000c", NULL, "1997",
 	"Street Fighter EX Plus (USA 970311)\0", NULL, "Capcom / Arika", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfexpu1RomInfo, sfexpu1RomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bBiosDIPInfo,
 	sfexpu1Init, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4017,7 +4050,7 @@ struct BurnDriver BurnDrvSfexpj = {
 	"sfexpj", "sfexp", "coh1000c", NULL, "1997",
 	"Street Fighter EX Plus (Japan 970407)\0", NULL, "Capcom / Arika", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfexpjRomInfo, sfexpjRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bBiosDIPInfo,
 	sfexpjInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4072,7 +4105,7 @@ struct BurnDriver BurnDrvSfexpj1 = {
 	"sfexpj1", "sfexp", "coh1000c", NULL, "1997",
 	"Street Fighter EX Plus (Japan 970311)\0", NULL, "Capcom / Arika", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfexpj1RomInfo, sfexpj1RomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bBiosDIPInfo,
 	sfexpj1Init, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4122,7 +4155,7 @@ struct BurnDriver BurnDrvSfchamp = {
 	"sfchamp", NULL, "coh1000t", NULL, "1995",
 	"Super Football Champ (Ver 2.5O)\0", NULL, "Taito", "Taito FX-1A",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_SPORTSFOOTBALL, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_SPORTSFOOTBALL, 0,
 	NULL, sfchampRomInfo, sfchampRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	sfchampInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4172,7 +4205,7 @@ struct BurnDriver BurnDrvSfchampo = {
 	"sfchampo", "sfchamp", "coh1000t", NULL, "1995",
 	"Super Football Champ (Ver 2.4O)\0", NULL, "Taito", "Taito FX-1A",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_SPORTSFOOTBALL, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_SPORTSFOOTBALL, 0,
 	NULL, sfchampoRomInfo, sfchampoRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	sfchampoInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4222,7 +4255,7 @@ struct BurnDriver BurnDrvSfchampu = {
 	"sfchampu", "sfchamp", "coh1000t", NULL, "1995",
 	"Super Football Champ (Ver 2.4A)\0", NULL, "Taito America", "Taito FX-1A",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_SPORTSFOOTBALL, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_SPORTSFOOTBALL, 0,
 	NULL, sfchampuRomInfo, sfchampuRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	sfchampuInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4272,7 +4305,7 @@ struct BurnDriver BurnDrvSfchampj = {
 	"sfchampj", "sfchamp", "coh1000t", NULL, "1995",
 	"Super Football Champ (Ver 2.4J)\0", NULL, "Taito", "Taito FX-1A",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_SPORTSFOOTBALL, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_SPORTSFOOTBALL, 0,
 	NULL, sfchampjRomInfo, sfchampjRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	sfchampjInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4320,7 +4353,7 @@ struct BurnDriver BurnDrvPsyforce = {
 	"psyforce", NULL, "coh1000t", NULL, "1995",
 	"Psychic Force (Ver 2.4O)\0", NULL, "Taito", "Taito FX-1A",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, psyforceRomInfo, psyforceRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	psyforceInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4368,7 +4401,7 @@ struct BurnDriver BurnDrvPsyforcej = {
 	"psyforcej", "psyforce", "coh1000t", NULL, "1995",
 	"Psychic Force (Ver 2.4J)\0", NULL, "Taito", "Taito FX-1A",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, psyforcejRomInfo, psyforcejRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	psyforcejInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4416,7 +4449,7 @@ struct BurnDriver BurnDrvPsyforcex = {
 	"psyforcex", "psyforce", "coh1000t", NULL, "1995",
 	"Psychic Force EX (Ver 2.0J)\0", NULL, "Taito", "Taito FX-1A",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, psyforcexRomInfo, psyforcexRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	psyforcexInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4464,7 +4497,7 @@ struct BurnDriver BurnDrvMgcldate = {
 	"mgcldate", "mgcldtex", "coh1000t", NULL, "1996",
 	"Magical Date / Magical Date - Dokidoki Kokuhaku Daisakusen (Ver 2.02J)\0", NULL, "Taito", "Taito FX-1A",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_QUIZ, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_QUIZ, 0,
 	NULL, mgcldateRomInfo, mgcldateRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	mgcldateInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4512,7 +4545,7 @@ struct BurnDriver BurnDrvMgcldtex = {
 	"mgcldtex", NULL, "coh1000t", NULL, "1997",
 	"Magical Date EX / Magical Date - Sotsugyou Kokuhaku Daisakusen (Ver 2.01J)\0", NULL, "Taito", "Taito FX-1A",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_QUIZ, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_QUIZ, 0,
 	NULL, mgcldtexRomInfo, mgcldtexRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	mgcldtexInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4558,7 +4591,7 @@ struct BurnDriver BurnDrvRaystorm = {
 	"raystorm", NULL, "coh1000t", NULL, "1996",
 	"RayStorm (Ver 2.06A)\0", NULL, "Taito", "Taito FX-1B",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, raystormRomInfo, raystormRomName, NULL, NULL, NULL, NULL, RaystormInputInfo, RaystormZoomDIPInfo,
 	raystormInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4604,7 +4637,7 @@ struct BurnDriver BurnDrvRaystormo = {
 	"raystormo", "raystorm", "coh1000t", NULL, "1996",
 	"RayStorm (Ver 2.05O)\0", NULL, "Taito", "Taito FX-1B",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, raystormoRomInfo, raystormoRomName, NULL, NULL, NULL, NULL, RaystormInputInfo, RaystormZoomDIPInfo,
 	raystormoInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4650,7 +4683,7 @@ struct BurnDriver BurnDrvRaystormu = {
 	"raystormu", "raystorm", "coh1000t", NULL, "1996",
 	"RayStorm (Ver 2.05A)\0", NULL, "Taito", "Taito FX-1B",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, raystormuRomInfo, raystormuRomName, NULL, NULL, NULL, NULL, RaystormInputInfo, RaystormZoomDIPInfo,
 	raystormuInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4696,7 +4729,7 @@ struct BurnDriver BurnDrvRaystormj = {
 	"raystormj", "raystorm", "coh1000t", NULL, "1996",
 	"RayStorm (Ver 2.05J)\0", NULL, "Taito", "Taito FX-1B",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, raystormjRomInfo, raystormjRomName, NULL, NULL, NULL, NULL, RaystormInputInfo, RaystormZoomDIPInfo,
 	raystormjInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4746,7 +4779,7 @@ struct BurnDriver BurnDrvFtimpact = {
 	"ftimpact", "ftimpcta", "coh1000t", NULL, "1996",
 	"Fighters' Impact (Ver 2.02O)\0", NULL, "Taito", "Taito FX-1B",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, ftimpactRomInfo, ftimpactRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pZoomDIPInfo,
 	ftimpactInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4796,7 +4829,7 @@ struct BurnDriver BurnDrvFtimpactu = {
 	"ftimpactu", "ftimpcta", "coh1000t", NULL, "1996",
 	"Fighters' Impact (Ver 2.02A)\0", NULL, "Taito", "Taito FX-1B",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, ftimpactuRomInfo, ftimpactuRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pZoomDIPInfo,
 	ftimpactuInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4846,7 +4879,7 @@ struct BurnDriver BurnDrvFtimpactj = {
 	"ftimpactj", "ftimpcta", "coh1000t", NULL, "1996",
 	"Fighters' Impact (Ver 2.02J)\0", NULL, "Taito", "Taito FX-1B",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, ftimpactjRomInfo, ftimpactjRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pZoomDIPInfo,
 	ftimpactjInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4896,7 +4929,7 @@ struct BurnDriver BurnDrvFtimpcta = {
 	"ftimpcta", NULL, "coh1000t", NULL, "1997",
 	"Fighters' Impact A (Ver 2.00J)\0", NULL, "Taito", "Taito FX-1B",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, ftimpctaRomInfo, ftimpctaRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pZoomDIPInfo,
 	ftimpctaInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4944,7 +4977,7 @@ struct BurnDriver BurnDrvGdarius = {
 	"gdarius", "gdarius2", "coh1000t", NULL, "1997",
 	"G-Darius (Ver 2.02O)\0", NULL, "Taito", "Taito FX-1B",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_HORSHOOT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_HORSHOOT, 0,
 	NULL, gdariusRomInfo, gdariusRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pZoomDIPInfo,
 	gdariusInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -4992,7 +5025,7 @@ struct BurnDriver BurnDrvGdariusu = {
 	"gdariusu", "gdarius2", "coh1000t", NULL, "1997",
 	"G-Darius (Ver 2.02A)\0", NULL, "Taito", "Taito FX-1B",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_HORSHOOT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_HORSHOOT, 0,
 	NULL, gdariusuRomInfo, gdariusuRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pZoomDIPInfo,
 	gdariusuInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -5040,7 +5073,7 @@ struct BurnDriver BurnDrvGdariusj = {
 	"gdariusj", "gdarius2", "coh1000t", NULL, "1997",
 	"G-Darius (Ver 2.01J)\0", NULL, "Taito", "Taito FX-1B",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_HORSHOOT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_HORSHOOT, 0,
 	NULL, gdariusjRomInfo, gdariusjRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pZoomDIPInfo,
 	gdariusjInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -5088,7 +5121,7 @@ struct BurnDriver BurnDrvGdarius2 = {
 	"gdarius2", NULL, "coh1000t", NULL, "1997",
 	"G-Darius Ver.2 (Ver 2.03J)\0", NULL, "Taito", "Taito FX-1B",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_HORSHOOT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_HORSHOOT, 0,
 	NULL, gdarius2RomInfo, gdarius2RomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pZoomDIPInfo,
 	gdarius2Init, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -5159,7 +5192,7 @@ struct BurnDriver BurnDrvNbajamex = {
 	"nbajamex", NULL, "coh1000a", NULL, "1996",
 	"NBA Jam Extreme (ver. 1.10I)\0", NULL, "Acclaim", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 4, HARDWARE_MISC_POST90S, GBF_SPORTSMISC, 0,
+	BDF_GAME_WORKING, 4, HARDWARE_SONY_PSX_ARCADE, GBF_SPORTSMISC, 0,
 	NULL, nbajamexRomInfo, nbajamexRomName, NULL, NULL, NULL, NULL, NbajamexInputInfo, NbajamexDIPInfo,
 	nbajamexInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -5230,7 +5263,7 @@ struct BurnDriver BurnDrvNbajamexa = {
 	"nbajamexa", "nbajamex", "coh1000a", NULL, "1996",
 	"NBA Jam Extreme (ver. 1.04)\0", NULL, "Acclaim", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 4, HARDWARE_MISC_POST90S, GBF_SPORTSMISC, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 4, HARDWARE_SONY_PSX_ARCADE, GBF_SPORTSMISC, 0,
 	NULL, nbajamexaRomInfo, nbajamexaRomName, NULL, NULL, NULL, NULL, NbajamexInputInfo, NbajamexDIPInfo,
 	nbajamexaInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -5287,7 +5320,7 @@ struct BurnDriver BurnDrvHvnsgate = {
 	"hvnsgate", NULL, "coh1001l", NULL, "1996",
 	"Heaven's Gate\0", NULL, "Racdym / Atlus", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, hvnsgateRomInfo, hvnsgateRomName, NULL, NULL, NULL, NULL, Zn2pInputInfo, Zn2pDIPInfo,
 	hvnsgateInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -5342,7 +5375,7 @@ struct BurnDriver BurnDrvAerofgts = {
 	"aerofgts", NULL, "coh1002v", NULL, "1996",
 	"Aero Fighters Special (USA)\0", NULL, "McO'River, Inc.", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, FBF_SONICWI,
 	NULL, aerofgtsRomInfo, aerofgtsRomName, NULL, NULL, NULL, NULL, AerofgtsInputInfo, AerofgtsDIPInfo,
 	aerofgtsInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	240, 320, 3, 4
@@ -5397,7 +5430,7 @@ struct BurnDriver BurnDrvAerofgtst = {
 	"aerofgtst", "aerofgts", "coh1002v", NULL, "1996",
 	"Aero Fighters Special (Taiwan)\0", NULL, "Video System Co.", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_CLONE | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, FBF_SONICWI,
 	NULL, aerofgtstRomInfo, aerofgtstRomName, NULL, NULL, NULL, NULL, AerofgtsInputInfo, AerofgtsDIPInfo,
 	aerofgtstInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	240, 320, 3, 4
@@ -5452,7 +5485,7 @@ struct BurnDriver BurnDrvSncwgltd = {
 	"sncwgltd", "aerofgts", "coh1002v", NULL, "1996",
 	"Sonic Wings Limited (Japan)\0", NULL, "Video System Co.", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_CLONE | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, FBF_SONICWI,
 	NULL, sncwgltdRomInfo, sncwgltdRomName, NULL, NULL, NULL, NULL, AerofgtsInputInfo, AerofgtsDIPInfo,
 	sncwgltdInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	240, 320, 3, 4
@@ -5504,7 +5537,7 @@ struct BurnDriver BurnDrvBeastrzr = {
 	"beastrzr", NULL, "coh1002e", NULL, "1997",
 	"Beastorizer (USA, Sep 22 1997)\0", NULL, "Eighting / Raizing", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, beastrzrRomInfo, beastrzrRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	beastrzrInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -5557,7 +5590,7 @@ struct BurnDriver BurnDrvBeastrzra = {
 	"beastrzra", "beastrzr", "coh1002e", NULL, "1997",
 	"Beastorizer (USA, Jun 21 1997)\0", NULL, "Eighting / Raizing", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, beastrzraRomInfo, beastrzraRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	beastrzraInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -5609,7 +5642,7 @@ struct BurnDriver BurnDrvBldyroar = {
 	"bldyroar", "beastrzr", "coh1002e", NULL, "1997",
 	"Bloody Roar (Japan, Jun 21 1997)\0", NULL, "Eighting / Raizing", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, bldyroarRomInfo, bldyroarRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	bldyroarInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -5664,7 +5697,7 @@ struct BurnDriver BurnDrvBldyror2 = {
 	"bldyror2", NULL, "coh1002e", NULL, "1998",
 	"Bloody Roar 2 (World)\0", NULL, "Eighting / Raizing", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, bldyror2RomInfo, bldyror2RomName, NULL, NULL, NULL, NULL, Bldyror2InputInfo, Bldyror2DIPInfo,
 	bldyror2Init, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -5719,7 +5752,7 @@ struct BurnDriver BurnDrvBldyror2u = {
 	"bldyror2u", "bldyror2", "coh1002e", NULL, "1998",
 	"Bloody Roar 2 (USA)\0", NULL, "Eighting / Raizing", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, bldyror2uRomInfo, bldyror2uRomName, NULL, NULL, NULL, NULL, Bldyror2InputInfo, Bldyror2DIPInfo,
 	bldyror2uInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -5774,7 +5807,7 @@ struct BurnDriver BurnDrvBldyror2a = {
 	"bldyror2a", "bldyror2", "coh1002e", NULL, "1998",
 	"Bloody Roar 2 (Asia)\0", NULL, "Eighting / Raizing", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, bldyror2aRomInfo, bldyror2aRomName, NULL, NULL, NULL, NULL, Bldyror2InputInfo, Bldyror2DIPInfo,
 	bldyror2aInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -5829,7 +5862,7 @@ struct BurnDriver BurnDrvBldyror2j = {
 	"bldyror2j", "bldyror2", "coh1002e", NULL, "1998",
 	"Bloody Roar 2 (Japan)\0", NULL, "Eighting / Raizing", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, bldyror2jRomInfo, bldyror2jRomName, NULL, NULL, NULL, NULL, Bldyror2InputInfo, Bldyror2DIPInfo,
 	bldyror2jInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -5890,7 +5923,7 @@ struct BurnDriver BurnDrvRvschool = {
 	"rvschool", NULL, "coh3002c", NULL, "1997",
 	"Rival Schools: United By Fate (Europe 971117)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, rvschoolRomInfo, rvschoolRomName, NULL, NULL, NULL, NULL, Capcom4bInputInfo, Capcom4bDIPInfo,
 	rvschoolInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -5951,7 +5984,7 @@ struct BurnDriver BurnDrvRvschoolu = {
 	"rvschoolu", "rvschool", "coh3002c", NULL, "1997",
 	"Rival Schools: United By Fate (USA 971117)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, rvschooluRomInfo, rvschooluRomName, NULL, NULL, NULL, NULL, Capcom4bInputInfo, Capcom4bDIPInfo,
 	rvschooluInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6012,7 +6045,7 @@ struct BurnDriver BurnDrvRvschoola = {
 	"rvschoola", "rvschool", "coh3002c", NULL, "1997",
 	"Rival Schools: United By Fate (Asia 971117)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, rvschoolaRomInfo, rvschoolaRomName, NULL, NULL, NULL, NULL, Capcom4bInputInfo, Capcom4bDIPInfo,
 	rvschoolaInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6073,7 +6106,7 @@ struct BurnDriver BurnDrvJgakuen = {
 	"jgakuen", "rvschool", "coh3002c", NULL, "1997",
 	"Shiritsu Justice Gakuen: Legion of Heroes (Japan 971216)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, jgakuenRomInfo, jgakuenRomName, NULL, NULL, NULL, NULL, Capcom4bInputInfo, Capcom4bDIPInfo,
 	jgakuenInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6134,7 +6167,7 @@ struct BurnDriver BurnDrvJgakuen1 = {
 	"jgakuen1", "rvschool", "coh3002c", NULL, "1997",
 	"Shiritsu Justice Gakuen: Legion of Heroes (Japan 971117)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, jgakuen1RomInfo, jgakuen1RomName, NULL, NULL, NULL, NULL, Capcom4bInputInfo, Capcom4bDIPInfo,
 	jgakuen1Init, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6185,7 +6218,7 @@ struct BurnDriver BurnDrvSfex2 = {
 	"sfex2", NULL, "coh3002c", NULL, "1998",
 	"Street Fighter EX2 (Europe 980312)\0", NULL, "Capcom / Arika", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfex2RomInfo, sfex2RomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bDIPInfo,
 	sfex2Init, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6236,7 +6269,7 @@ struct BurnDriver BurnDrvSfex2u = {
 	"sfex2u", "sfex2", "coh3002c", NULL, "1998",
 	"Street Fighter EX2 (USA 980526)\0", NULL, "Capcom / Arika", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfex2uRomInfo, sfex2uRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bDIPInfo,
 	sfex2uInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6287,7 +6320,7 @@ struct BurnDriver BurnDrvSfex2u1 = {
 	"sfex2u1", "sfex2", "coh3002c", NULL, "1998",
 	"Street Fighter EX2 (USA 980312)\0", NULL, "Capcom / Arika", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfex2u1RomInfo, sfex2u1RomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bDIPInfo,
 	sfex2u1Init, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6338,7 +6371,7 @@ struct BurnDriver BurnDrvSfex2a = {
 	"sfex2a", "sfex2", "coh3002c", NULL, "1998",
 	"Street Fighter EX2 (Asia 980312)\0", NULL, "Capcom / Arika", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfex2aRomInfo, sfex2aRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bDIPInfo,
 	sfex2aInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6389,7 +6422,7 @@ struct BurnDriver BurnDrvSfex2h = {
 	"sfex2h", "sfex2", "coh3002c", NULL, "1998",
 	"Street Fighter EX2 (Hispanic 980312)\0", NULL, "Capcom / Arika", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfex2hRomInfo, sfex2hRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bDIPInfo,
 	sfex2hInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6440,7 +6473,7 @@ struct BurnDriver BurnDrvSfex2j = {
 	"sfex2j", "sfex2", "coh3002c", NULL, "1998",
 	"Street Fighter EX2 (Japan 980312)\0", NULL, "Capcom / Arika", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfex2jRomInfo, sfex2jRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bDIPInfo,
 	sfex2jInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6493,7 +6526,7 @@ struct BurnDriver BurnDrvPlsmaswd = {
 	"plsmaswd", NULL, "coh3002c", NULL, "1998",
 	"Plasma Sword: Nightmare of Bilstein (USA 980316)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, plsmaswdRomInfo, plsmaswdRomName, NULL, NULL, NULL, NULL, PlsmaswdInputInfo, PlsmaswdDIPInfo,
 	plsmaswdInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6546,7 +6579,7 @@ struct BurnDriver BurnDrvPlsmaswda = {
 	"plsmaswda", "plsmaswd", "coh3002c", NULL, "1998",
 	"Plasma Sword: Nightmare of Bilstein (Asia 980316)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, plsmaswdaRomInfo, plsmaswdaRomName, NULL, NULL, NULL, NULL, PlsmaswdInputInfo, PlsmaswdDIPInfo,
 	plsmaswdaInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6599,7 +6632,7 @@ struct BurnDriver BurnDrvStargld2 = {
 	"stargld2", "plsmaswd", "coh3002c", NULL, "1998",
 	"Star Gladiator 2: Nightmare of Bilstein (Japan 980316)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, stargld2RomInfo, stargld2RomName, NULL, NULL, NULL, NULL, PlsmaswdInputInfo, PlsmaswdDIPInfo,
 	stargld2Init, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6644,7 +6677,7 @@ struct BurnDriver BurnDrvTgmj = {
 	"tgmj", NULL, "coh3002c", NULL, "1998",
 	"Tetris: The Grand Master (Japan 980710)\0", NULL, "Arika / Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, tgmjRomInfo, tgmjRomName, NULL, NULL, NULL, NULL, TgmjInputInfo, TgmjDIPInfo,
 	tgmjInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6699,7 +6732,7 @@ struct BurnDriver BurnDrvTechromn = {
 	"techromn", NULL, "coh3002c", NULL, "1998",
 	"Tech Romancer (Europe 980914)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, techromnRomInfo, techromnRomName, NULL, NULL, NULL, NULL, PlsmaswdInputInfo, PlsmaswdDIPInfo,
 	techromnInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6754,7 +6787,7 @@ struct BurnDriver BurnDrvTechromnu = {
 	"techromnu", "techromn", "coh3002c", NULL, "1998",
 	"Tech Romancer (USA 980914)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, techromnuRomInfo, techromnuRomName, NULL, NULL, NULL, NULL, PlsmaswdInputInfo, PlsmaswdDIPInfo,
 	techromnuInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6809,7 +6842,7 @@ struct BurnDriver BurnDrvTechromna = {
 	"techromna", "techromn", "coh3002c", NULL, "1998",
 	"Tech Romancer (Asia 980914)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, techromnaRomInfo, techromnaRomName, NULL, NULL, NULL, NULL, PlsmaswdInputInfo, PlsmaswdDIPInfo,
 	techromnaInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6864,7 +6897,7 @@ struct BurnDriver BurnDrvKikaioh = {
 	"kikaioh", "techromn", "coh3002c", NULL, "1998",
 	"Choukou Senki Kikaioh (Japan 980914)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, kikaiohRomInfo, kikaiohRomName, NULL, NULL, NULL, NULL, PlsmaswdInputInfo, PlsmaswdDIPInfo,
 	kikaiohInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6919,7 +6952,7 @@ struct BurnDriver BurnDrvSfex2p = {
 	"sfex2p", NULL, "coh3002c", NULL, "1999",
 	"Street Fighter EX2 Plus (Europe 990611)\0", NULL, "Capcom / Arika", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfex2pRomInfo, sfex2pRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bDIPInfo,
 	sfex2pInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -6974,7 +7007,7 @@ struct BurnDriver BurnDrvSfex2pu = {
 	"sfex2pu", "sfex2p", "coh3002c", NULL, "1999",
 	"Street Fighter EX2 Plus (USA 990611)\0", NULL, "Capcom / Arika", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfex2puRomInfo, sfex2puRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bDIPInfo,
 	sfex2puInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7029,7 +7062,7 @@ struct BurnDriver BurnDrvSfex2pa = {
 	"sfex2pa", "sfex2p", "coh3002c", NULL, "1999",
 	"Street Fighter EX2 Plus (Asia 990611)\0", NULL, "Capcom / Arika", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfex2paRomInfo, sfex2paRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bDIPInfo,
 	sfex2paInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7084,7 +7117,7 @@ struct BurnDriver BurnDrvSfex2ph = {
 	"sfex2ph", "sfex2p", "coh3002c", NULL, "1999",
 	"Street Fighter EX2 Plus (Hispanic 990611)\0", NULL, "Capcom / Arika", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfex2phRomInfo, sfex2phRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bDIPInfo,
 	sfex2phInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7139,7 +7172,7 @@ struct BurnDriver BurnDrvSfex2pj = {
 	"sfex2pj", "sfex2p", "coh3002c", NULL, "1999",
 	"Street Fighter EX2 Plus (Japan 990611)\0", NULL, "Capcom / Arika", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, FBF_SF,
 	NULL, sfex2pjRomInfo, sfex2pjRomName, NULL, NULL, NULL, NULL, Capcom6bInputInfo, Capcom6bDIPInfo,
 	sfex2pjInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7193,7 +7226,7 @@ struct BurnDriver BurnDrvStrider2 = {
 	"strider2", NULL, "coh3002c", NULL, "1999",
 	"Strider 2 (Europe 991213)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 1, HARDWARE_MISC_POST90S, GBF_PLATFORM | GBF_SCRFIGHT, 0,
+	BDF_GAME_WORKING, 1, HARDWARE_SONY_PSX_ARCADE, GBF_PLATFORM | GBF_SCRFIGHT, 0,
 	NULL, strider2RomInfo, strider2RomName, NULL, NULL, NULL, NULL, Strider2InputInfo, Strider2DIPInfo,
 	strider2Init, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7247,7 +7280,7 @@ struct BurnDriver BurnDrvStrider2u = {
 	"strider2u", "strider2", "coh3002c", NULL, "1999",
 	"Strider 2 (USA 991213)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 1, HARDWARE_MISC_POST90S, GBF_PLATFORM | GBF_SCRFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 1, HARDWARE_SONY_PSX_ARCADE, GBF_PLATFORM | GBF_SCRFIGHT, 0,
 	NULL, strider2uRomInfo, strider2uRomName, NULL, NULL, NULL, NULL, Strider2InputInfo, Strider2DIPInfo,
 	strider2uInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7301,7 +7334,7 @@ struct BurnDriver BurnDrvStrider2a = {
 	"strider2a", "strider2", "coh3002c", NULL, "1999",
 	"Strider 2 (Asia 991213)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 1, HARDWARE_MISC_POST90S, GBF_PLATFORM | GBF_SCRFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 1, HARDWARE_SONY_PSX_ARCADE, GBF_PLATFORM | GBF_SCRFIGHT, 0,
 	NULL, strider2aRomInfo, strider2aRomName, NULL, NULL, NULL, NULL, Strider2InputInfo, Strider2DIPInfo,
 	strider2aInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7355,7 +7388,7 @@ struct BurnDriver BurnDrvShiryu2 = {
 	"shiryu2", "strider2", "coh3002c", NULL, "1999",
 	"Strider Hiryu 2 (Japan 991213)\0", NULL, "Capcom", "ZN-2",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 1, HARDWARE_MISC_POST90S, GBF_PLATFORM | GBF_SCRFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 1, HARDWARE_SONY_PSX_ARCADE, GBF_PLATFORM | GBF_SCRFIGHT, 0,
 	NULL, shiryu2RomInfo, shiryu2RomName, NULL, NULL, NULL, NULL, Strider2InputInfo, Strider2DIPInfo,
 	shiryu2Init, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7407,7 +7440,7 @@ struct BurnDriver BurnDrvGlpracr2 = {
 	"glpracr2", NULL, "coh1002m", NULL, "1997",
 	"Gallop Racer 2 (Export)\0", NULL, "Tecmo", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_SPORTSMISC, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_SPORTSMISC, 0,
 	NULL, glpracr2RomInfo, glpracr2RomName, NULL, NULL, NULL, NULL, Glpracr2InputInfo, Glpracr2DIPInfo,
 	glpracr2Init, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7459,7 +7492,7 @@ struct BurnDriver BurnDrvGlpracr2j = {
 	"glpracr2j", "glpracr2", "coh1002m", NULL, "1997",
 	"Gallop Racer 2 (Japan)\0", NULL, "Tecmo", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_SPORTSMISC, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_SPORTSMISC, 0,
 	NULL, glpracr2jRomInfo, glpracr2jRomName, NULL, NULL, NULL, NULL, Glpracr2InputInfo, Glpracr2DIPInfo,
 	glpracr2jInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7514,7 +7547,7 @@ struct BurnDriver BurnDrvGlpracr2l = {
 	"glpracr2l", "glpracr2", "coh1002m", NULL, "1997",
 	"Gallop Racer 2 Link HW (Japan)\0", NULL, "Tecmo", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_SPORTSMISC, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_SPORTSMISC, 0,
 	NULL, glpracr2lRomInfo, glpracr2lRomName, NULL, NULL, NULL, NULL, Glpracr2InputInfo, Glpracr2DIPInfo,
 	glpracr2lInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7562,7 +7595,7 @@ struct BurnDriver BurnDrvDoapp = {
 	"doapp", NULL, "coh1002m", NULL, "1998",
 	"Dead Or Alive ++ (Japan/USA/Export)\0", NULL, "Tecmo", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, doappRomInfo, doappRomName, NULL, NULL, NULL, NULL, Zn2pInputInfo, Zn2pDIPInfo,
 	doappInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7610,7 +7643,7 @@ struct BurnDriver BurnDrvDoappk = {
 	"doappk", "doapp", "coh1002m", NULL, "1998",
 	"Dead Or Alive ++ (Korea)\0", NULL, "Tecmo", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VSFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VSFIGHT, 0,
 	NULL, doappkRomInfo, doappkRomName, NULL, NULL, NULL, NULL, Zn2pInputInfo, Zn2pDIPInfo,
 	doappkInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7678,7 +7711,7 @@ struct BurnDriver BurnDrvCbaj = {
 	"cbaj", NULL, "coh1002m", NULL, "1998",
 	"Cool Boarders Arcade Jam (Export)\0", NULL, "UEP Systems", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 1, HARDWARE_MISC_POST90S, GBF_RACING, 0,
+	BDF_GAME_WORKING, 1, HARDWARE_SONY_PSX_ARCADE, GBF_RACING, 0,
 	NULL, cbajRomInfo, cbajRomName, NULL, NULL, NULL, NULL, Zn1pInputInfo, Zn1pDIPInfo,
 	cbajInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7759,7 +7792,7 @@ struct BurnDriver BurnDrvCbajbl = {
 	"cbajbl", "cbaj", "coh1002m", NULL, "1998",
 	"Cool Boarders Arcade Jam (Export bootleg)\0", NULL, "bootleg", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE | BDF_BOOTLEG, 1, HARDWARE_MISC_POST90S, GBF_RACING, 0,
+	BDF_GAME_WORKING | BDF_CLONE | BDF_BOOTLEG, 1, HARDWARE_SONY_PSX_ARCADE, GBF_RACING, 0,
 	NULL, cbajblRomInfo, cbajblRomName, NULL, NULL, NULL, NULL, Zn1pInputInfo, Zn1pDIPInfo,
 	cbajblInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7803,7 +7836,7 @@ struct BurnDriver BurnDrvShngmtkb = {
 	"shngmtkb", NULL, "coh1002m", NULL, "1998",
 	"Shanghai Matekibuyuu (Japan)\0", NULL, "Sunsoft / Activision", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, shngmtkbRomInfo, shngmtkbRomName, NULL, NULL, NULL, NULL, Zn2pInputInfo, Zn2pDIPInfo,
 	shngmtkbInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7849,7 +7882,7 @@ struct BurnDriver BurnDrvTondemo = {
 	"tondemo", NULL, "coh1002m", NULL, "1999",
 	"Tondemo Crisis (Japan)\0", NULL, "Tecmo", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 1, HARDWARE_MISC_POST90S, GBF_MINIGAMES, 0,
+	BDF_GAME_WORKING, 1, HARDWARE_SONY_PSX_ARCADE, GBF_MINIGAMES, 0,
 	NULL, tondemoRomInfo, tondemoRomName, NULL, NULL, NULL, NULL, Zn1pInputInfo, Zn1pDIPInfo,
 	tondemoInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7902,7 +7935,7 @@ struct BurnDriver BurnDrvGlpracr3 = {
 	"glpracr3", NULL, "coh1002m", NULL, "1999",
 	"Gallop Racer 3 (Export)\0", NULL, "Tecmo", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_SPORTSMISC, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_SPORTSMISC, 0,
 	NULL, glpracr3RomInfo, glpracr3RomName, NULL, NULL, NULL, NULL, Glpracr2InputInfo, Glpracr2DIPInfo,
 	glpracr3Init, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -7954,7 +7987,7 @@ struct BurnDriver BurnDrvGlpracr3j = {
 	"glpracr3j", "glpracr3", "coh1002m", NULL, "1999",
 	"Gallop Racer 3 (Japan)\0", NULL, "Tecmo", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_SPORTSMISC, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_SPORTSMISC, 0,
 	NULL, glpracr3jRomInfo, glpracr3jRomName, NULL, NULL, NULL, NULL, Glpracr2InputInfo, Glpracr2DIPInfo,
 	glpracr3jInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8014,7 +8047,7 @@ struct BurnDriver BurnDrvFlamegun = {
 	"flamegun", NULL, "coh1002m", NULL, "1999",
 	"Flame Gunner (Export)\0", NULL, "Gaps Inc.", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_SHOOT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_SHOOT, 0,
 	NULL, flamegunRomInfo, flamegunRomName, NULL, NULL, NULL, NULL, Zn2pInputInfo, Zn2pDIPInfo,
 	flamegunInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8074,7 +8107,7 @@ struct BurnDriver BurnDrvFlamegunj = {
 	"flamegunj", "flamegun", "coh1002m", NULL, "1999",
 	"Flame Gunner (Japan)\0", NULL, "Gaps Inc.", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_SHOOT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_SHOOT, 0,
 	NULL, flamegunjRomInfo, flamegunjRomName, NULL, NULL, NULL, NULL, Zn2pInputInfo, Zn2pDIPInfo,
 	flamegunjInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8114,7 +8147,7 @@ struct BurnDriver BurnDrvLpadv = {
 	"lpadv", NULL, "coh1002m", NULL, "1999",
 	"Logic Pro Adventure (Japan)\0", NULL, "Amuse World", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, lpadvRomInfo, lpadvRomName, NULL, NULL, NULL, NULL, Zn2pInputInfo, Zn2pDIPInfo,
 	lpadvInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8152,7 +8185,7 @@ struct BurnDriver BurnDrvTblkkuzu = {
 	"tblkkuzu", NULL, "coh1002m", NULL, "2000",
 	"The Block Kuzushi (Japan)\0", NULL, "Tamsoft / D3 Publisher", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_BREAKOUT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_BREAKOUT, 0,
 	NULL, tblkkuzuRomInfo, tblkkuzuRomName, NULL, NULL, NULL, NULL, Zn2pInputInfo, Zn2pDIPInfo,
 	tblkkuzuInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8207,7 +8240,7 @@ struct BurnDriver BurnDrv1on1gov = {
 	"1on1gov", NULL, "coh1002m", NULL, "2000",
 	"1 on 1 Government (Japan)\0", NULL, "Tecmo", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 4, HARDWARE_MISC_POST90S, GBF_SPORTSMISC, 0,
+	BDF_GAME_WORKING, 4, HARDWARE_SONY_PSX_ARCADE, GBF_SPORTSMISC, 0,
 	NULL, zn1on1govRomInfo, zn1on1govRomName, NULL, NULL, NULL, NULL, ZnInputInfo, ZnDIPInfo,
 	zn1on1govInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8253,7 +8286,7 @@ struct BurnDriver BurnDrvTwcupmil = {
 	"twcupmil", NULL, "coh1002m", NULL, "2000",
 	"Tecmo World Cup Millennium (Japan)\0", NULL, "Tecmo", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_SPORTSFOOTBALL, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_SPORTSFOOTBALL, 0,
 	NULL, twcupmilRomInfo, twcupmilRomName, NULL, NULL, NULL, NULL, Zn2pInputInfo, Zn2pDIPInfo,
 	twcupmilInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8291,7 +8324,7 @@ struct BurnDriver BurnDrvMfjump = {
 	"mfjump", NULL, "coh1002m", NULL, "2001",
 	"Monster Farm Jump (Japan)\0", NULL, "Tecmo", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_ACTION, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_ACTION, 0,
 	NULL, mfjumpRomInfo, mfjumpRomName, NULL, NULL, NULL, NULL, Zn2pInputInfo, Zn2pDIPInfo,
 	mfjumpInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8340,7 +8373,7 @@ struct BurnDriver BurnDrvBrvblade = {
 	"brvblade", NULL, "coh1002m", NULL, "2000",
 	"Brave Blade (World)\0", NULL, "Eighting / Raizing", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, brvbladeRomInfo, brvbladeRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	brvbladeInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	240, 320, 3, 4
@@ -8389,7 +8422,7 @@ struct BurnDriver BurnDrvBrvbladeu = {
 	"brvbladeu", "brvblade", "coh1002m", NULL, "2000",
 	"Brave Blade (USA)\0", NULL, "Eighting / Raizing", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_CLONE | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, brvbladeuRomInfo, brvbladeuRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	brvbladeuInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	240, 320, 3, 4
@@ -8438,7 +8471,7 @@ struct BurnDriver BurnDrvBrvbladea = {
 	"brvbladea", "brvblade", "coh1002m", NULL, "2000",
 	"Brave Blade (Asia)\0", NULL, "Eighting / Raizing", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_CLONE | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, brvbladeaRomInfo, brvbladeaRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	brvbladeaInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	240, 320, 3, 4
@@ -8487,7 +8520,7 @@ struct BurnDriver BurnDrvBrvbladej = {
 	"brvbladej", "brvblade", "coh1002m", NULL, "2000",
 	"Brave Blade (Japan)\0", NULL, "Eighting / Raizing", "ZN-1",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_CLONE | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, brvbladejRomInfo, brvbladejRomName, NULL, NULL, NULL, NULL, Znt2pInputInfo, Znt2pDIPInfo,
 	brvbladejInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	240, 320, 3, 4
@@ -8516,7 +8549,7 @@ struct BurnDriver BurnDrvCoh3002t = {
 	"coh3002t", NULL, NULL, NULL, "1998",
 	"Taito G-NET\0", "BIOS only", "Taito", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_BOARDROM, 0, HARDWARE_MISC_POST90S, GBF_BIOS, 0,
+	BDF_BOARDROM, 0, HARDWARE_SONY_PSX_ARCADE, GBF_BIOS, 0,
 	NULL, coh3002tRomInfo, coh3002tRomName, NULL, NULL, NULL, NULL, NULL, NULL,
 	NULL, NULL, NULL, NULL, NULL, NULL, 0x8000,
 	640, 480, 4, 3
@@ -8584,6 +8617,7 @@ static struct BurnDIPInfo GnZnt2p31DIPList[] =
 };
 ZN_DIPINFO(Znt2pGnZnt2p00, Znt2p, GnZnt2p00)
 ZN_DIPINFO(Znt2pGnZnt2p11, Znt2p, GnZnt2p11)
+ZN_DIPINFO(GobyrcGnZnt2p00, Gobyrc, GnZnt2p00)
 ZN_DIPINFO(RaystormGnAerofgts31, Raystorm, GnAerofgts31)
 ZN_DIPINFO(Znt2pGnZnt2p31, Znt2p, GnZnt2p31)
 ZN_DIPINFO(RaystormGnZnt2p31, Raystorm, GnZnt2p31)
@@ -8615,7 +8649,7 @@ struct BurnDriver BurnDrvChaoshea = {
 	"chaoshea", NULL, "coh3002t", NULL, "1998",
 	"Chaos Heat (V2.09O 1998/10/02 17:00)\0", NULL, "Taito", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_SCRFIGHT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_SCRFIGHT, 0,
 	NULL, chaosheaRomInfo, chaosheaRomName, chaosheaHDDInfo, chaosheaHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	chaosheaInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8648,7 +8682,7 @@ struct BurnDriver BurnDrvChaosheaj = {
 	"chaosheaj", "chaoshea", "coh3002t", NULL, "1998",
 	"Chaos Heat (V2.08J 1998/09/25 17:00)\0", NULL, "Taito", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_SCRFIGHT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_SCRFIGHT, 0,
 	NULL, chaosheajRomInfo, chaosheajRomName, chaosheajHDDInfo, chaosheajHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	chaosheajInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8681,7 +8715,7 @@ struct BurnDriver BurnDrvRaycris = {
 	"raycris", NULL, "coh3002t", NULL, "1998",
 	"RayCrisis (V2.03O 1998/11/15 15:43)\0", NULL, "Taito", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, raycrisRomInfo, raycrisRomName, raycrisHDDInfo, raycrisHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	raycrisInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8714,7 +8748,7 @@ struct BurnDriver BurnDrvRaycrisj = {
 	"raycrisj", "raycris", "coh3002t", NULL, "1998",
 	"RayCrisis (V2.03J 1998/11/15 15:43)\0", NULL, "Taito", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, raycrisjRomInfo, raycrisjRomName, raycrisjHDDInfo, raycrisjHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	raycrisjInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8747,7 +8781,7 @@ struct BurnDriver BurnDrvSpuzbobl = {
 	"spuzbobl", NULL, "coh3002t", NULL, "1999",
 	"Super Puzzle Bobble (V2.05O 1999/2/24 18:00)\0", NULL, "Taito", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, spuzboblRomInfo, spuzboblRomName, spuzboblHDDInfo, spuzboblHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	spuzboblInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8780,7 +8814,7 @@ struct BurnDriver BurnDrvSpuzboblj = {
 	"spuzboblj", "spuzbobl", "coh3002t", NULL, "1999",
 	"Super Puzzle Bobble (V2.04J 1999/2/17 02:10)\0", NULL, "Taito", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, spuzbobljRomInfo, spuzbobljRomName, spuzbobljHDDInfo, spuzbobljHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	spuzbobljInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8813,9 +8847,77 @@ struct BurnDriver BurnDrvFlipmaze = {
 	"flipmaze", NULL, "coh3002t", NULL, "1999",
 	"Flip Maze (V2.04J 1999/09/02 20:00)\0", NULL, "MOSS / Taito", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, flipmazeRomInfo, flipmazeRomName, flipmazeHDDInfo, flipmazeHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	flipmazeInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
+	320, 240, 4, 3
+};
+
+// Go By RC (V2.03O 1999/05/25 13:31)
+
+static struct BurnRomInfo gobyrcRomDesc[] = {
+	{ "",                                0x0000000, 0x00000000, 0 },
+};
+
+STDROMPICKEXT(gobyrc, gobyrc, coh3002t)
+STD_ROM_FN(gobyrc)
+
+static struct BurnHDDInfo gobyrcHDDDesc[] = {
+	{ "gobyrc", "0bee1f495fc8b033fd56aad9260ae94abb35eb58" }
+};
+
+STD_HDD_PICK(gobyrc)
+STD_HDD_FN(gobyrc)
+
+static INT32 gobyrcInit()
+{
+	gnet_card_type = GN_CARD_TAITO2;
+	gnet_has_zoom = 1;
+	zn_rc_controller = 1;
+	return ZnInit(gnetLoad, ZN_GNET);
+}
+
+struct BurnDriver BurnDrvGobyrc = {
+	"gobyrc", NULL, "coh3002t", NULL, "1999",
+	"Go By RC (V2.03O 1999/05/25 13:31)\0", NULL, "Taito", "Taito G-NET",
+	NULL, NULL, NULL, NULL,
+	BDF_GAME_WORKING, 1, HARDWARE_SONY_PSX_ARCADE, GBF_RACING, 0,
+	NULL, gobyrcRomInfo, gobyrcRomName, gobyrcHDDInfo, gobyrcHDDName, NULL, NULL, GobyrcInputInfo, GobyrcGnZnt2p00DIPInfo,
+	gobyrcInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
+	320, 240, 4, 3
+};
+
+// RC De Go (V2.03J 1999/05/22 19:29)
+
+static struct BurnRomInfo rcdegoRomDesc[] = {
+	{ "",                                0x0000000, 0x00000000, 0 },
+};
+
+STDROMPICKEXT(rcdego, rcdego, coh3002t)
+STD_ROM_FN(rcdego)
+
+static struct BurnHDDInfo rcdegoHDDDesc[] = {
+	{ "rcdego", "9e177f2a3954cfea0c8c5a288e116324d10f5dd1" }
+};
+
+STD_HDD_PICK(rcdego)
+STD_HDD_FN(rcdego)
+
+static INT32 rcdegoInit()
+{
+	gnet_card_type = GN_CARD_TAITO1;
+	gnet_has_zoom = 1;
+	zn_rc_controller = 1;
+	return ZnInit(gnetLoad, ZN_GNET);
+}
+
+struct BurnDriver BurnDrvRcdego = {
+	"rcdego", "gobyrc", "coh3002t", NULL, "1999",
+	"RC De Go (V2.03J 1999/05/22 19:29)\0", NULL, "Taito", "Taito G-NET",
+	NULL, NULL, NULL, NULL,
+	BDF_GAME_WORKING | BDF_CLONE, 1, HARDWARE_SONY_PSX_ARCADE, GBF_RACING, 0,
+	NULL, rcdegoRomInfo, rcdegoRomName, rcdegoHDDInfo, rcdegoHDDName, NULL, NULL, GobyrcInputInfo, GobyrcGnZnt2p00DIPInfo,
+	rcdegoInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
 };
 
@@ -8846,7 +8948,7 @@ struct BurnDriver BurnDrvShikigam = {
 	"shikigam", NULL, "coh3002t", NULL, "2001",
 	"Shikigami no Shiro (V2.03J 2001/08/07 18:11)\0", NULL, "Alfa System / Taito", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, shikigamRomInfo, shikigamRomName, shikigamHDDInfo, shikigamHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	shikigamInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	240, 320, 3, 4
@@ -8879,7 +8981,7 @@ struct BurnDriver BurnDrvShikigama = {
 	"shikigama", "shikigam", "coh3002t", NULL, "2001",
 	"Shikigami no Shiro - internal build (V1.02J 2001/09/27 18:45)\0", NULL, "Alfa System / Taito", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_CLONE | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, shikigamaRomInfo, shikigamaRomName, shikigamaHDDInfo, shikigamaHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	shikigamaInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	240, 320, 3, 4
@@ -8910,9 +9012,9 @@ static INT32 kolloncInit()
 
 struct BurnDriver BurnDrvKollonc = {
 	"kollonc", NULL, "coh3002t", NULL, "2003",
-	"Kollon (V2.04JC 2003/11/01 12:00)\0", NULL, "CyberFront", "Taito G-NET",
+	"Kollon (V2.04JC 2003/11/01 12:00)\0", "Set BIOS Flash to Off after first run!", "CyberFront", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, kolloncRomInfo, kolloncRomName, kolloncHDDInfo, kolloncHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p11DIPInfo,
 	kolloncInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8945,7 +9047,7 @@ struct BurnDriver BurnDrvOtenamih = {
 	"otenamih", NULL, "coh3002t", NULL, "1999",
 	"Otenami Haiken (V2.04J 1999/02/01 18:00:00)\0", NULL, "Success", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, otenamihRomInfo, otenamihRomName, otenamihHDDInfo, otenamihHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	otenamihInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -8978,7 +9080,7 @@ struct BurnDriver BurnDrvPsyvaria = {
 	"psyvaria", NULL, "coh3002t", NULL, "2000",
 	"Psyvariar -Medium Unit- (V2.02O 2000/02/22 13:00)\0", NULL, "Success", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, psyvariaRomInfo, psyvariaRomName, psyvariaHDDInfo, psyvariaHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	psyvariaInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	240, 320, 3, 4
@@ -9011,7 +9113,7 @@ struct BurnDriver BurnDrvPsyvarij = {
 	"psyvarij", "psyvaria", "coh3002t", NULL, "2000",
 	"Psyvariar -Medium Unit- (V2.04J 2000/02/15 11:00)\0", NULL, "Success", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_CLONE | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, psyvarijRomInfo, psyvarijRomName, psyvarijHDDInfo, psyvarijHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	psyvarijInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	240, 320, 3, 4
@@ -9044,7 +9146,7 @@ struct BurnDriver BurnDrvPsyvarrv = {
 	"psyvarrv", NULL, "coh3002t", NULL, "2000",
 	"Psyvariar -Revision- (V2.04J 2000/08/11 22:00)\0", NULL, "Success", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, psyvarrvRomInfo, psyvarrvRomName, psyvarrvHDDInfo, psyvarrvHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	psyvarrvInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	240, 320, 3, 4
@@ -9077,7 +9179,7 @@ struct BurnDriver BurnDrvZokuoten = {
 	"zokuoten", NULL, "coh3002t", NULL, "2003",
 	"Zoku Otenamihaiken (V2.05J 2003/05/12 18:00)\0", NULL, "Success", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, zokuotenRomInfo, zokuotenRomName, zokuotenHDDInfo, zokuotenHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	zokuotenInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -9110,7 +9212,7 @@ struct BurnDriver BurnDrvZokuotena = {
 	"zokuotena", "zokuoten", "coh3002t", NULL, "2001",
 	"Zoku Otenamihaiken (V2.03J 2001/02/16 16:00)\0", NULL, "Success", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING | BDF_CLONE, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, zokuotenaRomInfo, zokuotenaRomName, zokuotenaHDDInfo, zokuotenaHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	zokuotenaInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -9143,7 +9245,7 @@ struct BurnDriver BurnDrvZooo = {
 	"zooo", NULL, "coh3002t", NULL, "2004",
 	"Zooo (V2.01JA 2004/04/13 12:00)\0", NULL, "Success", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, zoooRomInfo, zoooRomName, zoooHDDInfo, zoooHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	zoooInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -9174,9 +9276,9 @@ static INT32 otenamhfInit()
 
 struct BurnDriver BurnDrvOtenamhf = {
 	"otenamhf", NULL, "coh3002t", NULL, "2005",
-	"Otenami Haiken Final (V2.07JC 2005/04/20 15:36)\0", NULL, "Success / Warashi", "Taito G-NET",
+	"Otenami Haiken Final (V2.07JC 2005/04/20 15:36)\0", "Set BIOS Flash to Off after first run!", "Success / Warashi", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, otenamhfRomInfo, otenamhfRomName, otenamhfHDDInfo, otenamhfHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p11DIPInfo,
 	otenamhfInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -9209,7 +9311,7 @@ struct BurnDriver BurnDrvShanghss = {
 	"shanghss", NULL, "coh3002t", NULL, "2000",
 	"Shanghai Shoryu Sairin (V2.03J 2000/05/26 12:45:28)\0", NULL, "Warashi", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, shanghssRomInfo, shanghssRomName, shanghssHDDInfo, shanghssHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	shanghssInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -9242,7 +9344,7 @@ struct BurnDriver BurnDrvSoutenry = {
 	"soutenry", NULL, "coh3002t", NULL, "2000",
 	"Soutenryu (V2.07J 2000/12/14 11:13:02)\0", NULL, "Warashi", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, soutenryRomInfo, soutenryRomName, soutenryHDDInfo, soutenryHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	soutenryInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -9275,7 +9377,7 @@ struct BurnDriver BurnDrvShangtou = {
 	"shangtou", NULL, "coh3002t", NULL, "2002",
 	"Shanghai Sangokuhai Tougi (Ver 2.01J 2002/01/18 18:26:58)\0", NULL, "Warashi / Sunsoft / Taito", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, shangtouRomInfo, shangtouRomName, shangtouHDDInfo, shangtouHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	shangtouInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -9308,7 +9410,7 @@ struct BurnDriver BurnDrvNightrai = {
 	"nightrai", NULL, "coh3002t", NULL, "2001",
 	"Night Raid (V2.03J 2001/02/26 17:00)\0", NULL, "Takumi", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_HORSHOOT, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_HORSHOOT, 0,
 	NULL, nightraiRomInfo, nightraiRomName, nightraiHDDInfo, nightraiHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	nightraiInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -9341,7 +9443,7 @@ struct BurnDriver BurnDrvOtenki = {
 	"otenki", NULL, "coh3002t", NULL, "2001",
 	"Otenki Kororin (V2.01J 2001/07/02 10:00)\0", NULL, "Takumi", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING, 2, HARDWARE_MISC_POST90S, GBF_PUZZLE, 0,
+	BDF_GAME_WORKING, 2, HARDWARE_SONY_PSX_ARCADE, GBF_PUZZLE, 0,
 	NULL, otenkiRomInfo, otenkiRomName, otenkiHDDInfo, otenkiHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	otenkiInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	320, 240, 4, 3
@@ -9374,7 +9476,7 @@ struct BurnDriver BurnDrvXiistag = {
 	"xiistag", NULL, "coh3002t", NULL, "2002",
 	"XII Stag (V2.01J 2002/6/26 22:27)\0", NULL, "Triangle Service", "Taito G-NET",
 	NULL, NULL, NULL, NULL,
-	BDF_GAME_WORKING | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_MISC_POST90S, GBF_VERSHOOT, 0,
+	BDF_GAME_WORKING | BDF_ORIENTATION_VERTICAL, 2, HARDWARE_SONY_PSX_ARCADE, GBF_VERSHOOT, 0,
 	NULL, xiistagRomInfo, xiistagRomName, xiistagHDDInfo, xiistagHDDName, NULL, NULL, Znt2pInputInfo, Znt2pGnZnt2p00DIPInfo,
 	xiistagInit, ZnExit, ZnFrame, ZnDraw, ZnScan, &DrvRecalc, 0x8000,
 	240, 320, 3, 4
